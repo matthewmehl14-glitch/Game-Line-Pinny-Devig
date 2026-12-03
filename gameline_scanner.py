@@ -1,24 +1,16 @@
 """
 EV Game Line Scanner - Pinnacle no-vig baseline vs Kansas books.
 
-Changes from v1:
-  * America/Chicago timezone (DST-safe) for the slate window and all timestamps
-  * ESPN status check: any game ESPN reports as 'in' or 'post' is skipped
-  * Stale-Pinnacle guard: skip a market when the soft book updated more than
-    MAX_PINNY_LAG_MIN minutes after Pinnacle did
-  * NHL puck lines other than +/-1.5 are rejected (those are live lines)
-  * MIN_EDGE_PCT floor and MAX_EDGE_PCT "suspect" ceiling
-  * One play per game "side" (moneyline OR spread, never both) plus one total:
-    best edge across books, and never the opposite side of anything already logged
-  * Stores Sport + Event ID so the grader matches by ID, not by name
-  * BOOK_WEIGHTS: second weighted-consensus fair price shown next to Pinnacle's;
-    Discord marks each play ✅ if both models see an edge, ❌ if not
-  * FLAT_BET_AMOUNT: flat $ stake on plays that pass the Discord rule
-  * MAX_LOOKAHEAD_HRS / SPORT_LOOKAHEAD: only log games starting within N hours
-    (NCAAB uncapped by default); Discord-rule plays are exempt
-  * SPORT_MIN_EDGE: per-sport edge floors or 'off'
-  * CLV: every run refreshes 'Close Prob %' / 'CLV %' on pending plays from the
-    latest pregame Pinnacle no-vig price, so the last pregame run = closing line
+Active strategy (NCAAB + NHL):
+  * Sports: basketball_ncaab, icehockey_nhl only (NFL, NCAAF, NBA, WNBA, preseason off)
+  * Edge window: 2.0% to 4.99% for Sides (Moneyline & Spread), 3.0% to 4.99% for Totals
+  * Moneyline odds floor: plus-money only (Odds >= +100) to avoid negative-CLV ML favorites
+  * Look-ahead cap: <= 8 hours before start across all sports (no Discord exemption)
+  * Books: FanDuel, DraftKings, BetMGM, Caesars (williamhill_us), Novig (theScore/espnbet removed)
+  * Soft-book priority: Novig takes a -1.0% ranking penalty when competing against soft books
+    for the same game slot, while still logging true raw Pinnacle edge
+  * Weighted consensus: AGREE_MIN_EDGE_PCT = 2.5% for a ✅ check
+  * Flat stake: $35 flat on every qualifying play; manual workflow_dispatch only
 """
 import os
 import re
@@ -37,8 +29,9 @@ from ev_common import (
 API_KEY = os.environ.get("ODDS_API_KEY")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
-# Books you can bet in Kansas. Caesars' Odds API key is williamhill_us.
-KS_BOOKS = "fanduel,draftkings,betmgm,williamhill_us,espnbet,novig"
+# Usable Kansas books (theScore Bet / espnbet removed due to account limits).
+# Caesars' Odds API key is williamhill_us.
+KS_BOOKS = "fanduel,draftkings,betmgm,williamhill_us,novig"
 ALLOWED_BOOKS = set(KS_BOOKS.split(","))
 
 
@@ -72,39 +65,38 @@ BOOK_WEIGHTS = {k: v for k, v in _raw_weights.items() if k in _fetched}
 WEIGHTED_EXCLUDE_TARGET = os.environ.get("WEIGHTED_EXCLUDE_TARGET", "1") == "1"
 # Minimum total weight behind a weighted price before it counts
 WEIGHTED_MIN_WEIGHT = float(os.environ.get("WEIGHTED_MIN_WEIGHT", "2.0"))
-# Weighted edge at or above this = the two models agree
-AGREE_MIN_EDGE_PCT = float(os.environ.get("AGREE_MIN_EDGE_PCT", "0.0"))
+# Weighted edge at or above this = the two models agree (✅)
+AGREE_MIN_EDGE_PCT = float(os.environ.get("AGREE_MIN_EDGE_PCT", "2.5"))
 
-MIN_EDGE_PCT = float(os.environ.get("MIN_EDGE_PCT", "1.0"))
-MAX_EDGE_PCT = float(os.environ.get("MAX_EDGE_PCT", "15.0"))
+MIN_EDGE_PCT = float(os.environ.get("MIN_EDGE_PCT", "2.0"))
+TOTAL_MIN_EDGE_PCT = float(os.environ.get("TOTAL_MIN_EDGE_PCT", "3.0"))
+MAX_EDGE_PCT = float(os.environ.get("MAX_EDGE_PCT", "4.99"))
 MAX_PINNY_LAG_MIN = float(os.environ.get("MAX_PINNY_LAG_MIN", "10"))
 MIN_ODDS = int(os.environ.get("MIN_ODDS", "-150"))
 MAX_ODDS = int(os.environ.get("MAX_ODDS", "200"))
+# Moneyline odds floor (+100 = plus-money underdogs only; avoids negative-CLV ML favorites)
+ML_MIN_ODDS = int(os.environ.get("ML_MIN_ODDS", "100"))
+# Decay adjustment applied ONLY when ranking Novig against soft books for the same game slot
+NOVIG_RANK_PENALTY_PCT = float(os.environ.get("NOVIG_RANK_PENALTY_PCT", "1.0"))
 KELLY_FRACTION = float(os.environ.get("KELLY_FRACTION", "0.25"))
 # 1 = skip any game ESPN can't find. 0 = allow it (commence_time still enforced).
 REQUIRE_ESPN_PREGAME = os.environ.get("REQUIRE_ESPN_PREGAME", "0") == "1"
 # 1 = also post a short Discord message (with credit usage) when a run finds no new plays
-DISCORD_EMPTY_RUNS = os.environ.get("DISCORD_EMPTY_RUNS", "0") == "1"
-# Discord filter only - every play is still logged to the CSV.
-# Markets to post (Moneyline, Spread, Total, or ALL) and the minimum Pinnacle edge to post.
+DISCORD_EMPTY_RUNS = os.environ.get("DISCORD_EMPTY_RUNS", "1") == "1"
+# Discord filter: markets to post (Moneyline, Spread, Total, or ALL) and min Pinnacle edge
 DISCORD_MARKETS = {m.strip().lower() for m in
-                   os.environ.get("DISCORD_MARKETS", "Spread").split(",") if m.strip()}
+                   os.environ.get("DISCORD_MARKETS", "Moneyline,Spread,Total").split(",") if m.strip()}
 DISCORD_MIN_EDGE_PCT = float(os.environ.get("DISCORD_MIN_EDGE_PCT", "2.0"))
 
-
-# Flat stake (in dollars) for every play that passes the Discord rule above.
-# Kelly Units / Bet Amount are still logged next to it for comparison. 0 = off.
+# Flat stake (in dollars) for every play that passes the Discord rule above. 0 = off.
 FLAT_BET_AMOUNT = float(os.environ.get("FLAT_BET_AMOUNT", "35"))
 
-
-def discord_shows(row):
-    if "all" not in DISCORD_MARKETS and row["Market"].lower() not in DISCORD_MARKETS:
-        return False
-    return float(row["Edge %"]) >= DISCORD_MIN_EDGE_PCT
+MARKET_DISPLAY = {"h2h": "Moneyline", "spreads": "Spread", "totals": "Total"}
+DISPLAY_TO_KEY = {v: k for k, v in MARKET_DISPLAY.items()}
 
 
 def parse_sport_min_edge(raw):
-    """'americanfootball_ncaaf=2.5,icehockey_nhl_preseason=off' -> {sport: float|None}"""
+    """'americanfootball_nfl=off,basketball_nba=off' -> {sport: float|None}"""
     out = {}
     for part in (raw or "").split(","):
         if "=" not in part:
@@ -117,15 +109,22 @@ def parse_sport_min_edge(raw):
     return out
 
 
-# Per-sport overrides of MIN_EDGE_PCT; 'off' stops scanning that sport (saves credits).
-SPORT_MIN_EDGE = parse_sport_min_edge(os.environ.get("SPORT_MIN_EDGE", ""))
+# Active sports: NCAAB + NHL only. All other sports off to avoid low-CLV markets & save credits.
+DEFAULT_SPORT_MIN_EDGE = (
+    "americanfootball_nfl=off,"
+    "americanfootball_ncaaf=off,"
+    "basketball_nba=off,"
+    "basketball_wnba=off,"
+    "basketball_nba_preseason=off,"
+    "icehockey_nhl_preseason=off"
+)
+SPORT_MIN_EDGE = parse_sport_min_edge(os.environ.get("SPORT_MIN_EDGE", DEFAULT_SPORT_MIN_EDGE))
 
-# Look-ahead cap: only log plays on games starting within this many hours.
-# Per-sport overrides use the same 'sport=value' format; 'off' = no cap for that sport.
-MAX_LOOKAHEAD_HRS = float(os.environ.get("MAX_LOOKAHEAD_HRS", "5"))
-SPORT_LOOKAHEAD = parse_sport_min_edge(os.environ.get("SPORT_LOOKAHEAD", "basketball_ncaab=off"))
-# 1 = plays that pass the Discord rule (spread >= 2%) are logged at any look-ahead
-LOOKAHEAD_EXEMPT_DISCORD = os.environ.get("LOOKAHEAD_EXEMPT_DISCORD", "1") == "1"
+# Look-ahead cap: only log plays on games starting within N hours (all sports capped at 8h).
+MAX_LOOKAHEAD_HRS = float(os.environ.get("MAX_LOOKAHEAD_HRS", "8"))
+SPORT_LOOKAHEAD = parse_sport_min_edge(os.environ.get("SPORT_LOOKAHEAD", ""))
+# 0 = enforce look-ahead cap strictly for all plays (including Discord-eligible plays)
+LOOKAHEAD_EXEMPT_DISCORD = os.environ.get("LOOKAHEAD_EXEMPT_DISCORD", "0") == "1"
 
 
 def lookahead_cap(sport_key):
@@ -135,14 +134,40 @@ def lookahead_cap(sport_key):
     return MAX_LOOKAHEAD_HRS if MAX_LOOKAHEAD_HRS > 0 else None
 
 
-def passes_discord_rule(m_key, edge_pct):
+def market_min_edge(m_key, sport_floor):
+    """Effective minimum Pinnacle edge % for a market (Totals require TOTAL_MIN_EDGE_PCT)."""
+    if m_key == "totals":
+        return max(sport_floor, TOTAL_MIN_EDGE_PCT)
+    return sport_floor
+
+
+def discord_shows(row):
+    market = row["Market"].lower()
+    if "all" not in DISCORD_MARKETS and market not in DISCORD_MARKETS:
+        return False
+    edge = float(row["Edge %"])
+    if edge > MAX_EDGE_PCT:
+        return False
+    req_edge = max(DISCORD_MIN_EDGE_PCT, TOTAL_MIN_EDGE_PCT) if market == "total" else DISCORD_MIN_EDGE_PCT
+    if edge < req_edge:
+        return False
+    if market == "moneyline" and parse_odds(row["Odds"]) < ML_MIN_ODDS:
+        return False
+    return True
+
+
+def passes_discord_rule(m_key, edge_pct, odds):
     market = MARKET_DISPLAY[m_key].lower()
     if "all" not in DISCORD_MARKETS and market not in DISCORD_MARKETS:
         return False
-    return edge_pct >= DISCORD_MIN_EDGE_PCT
-
-MARKET_DISPLAY = {"h2h": "Moneyline", "spreads": "Spread", "totals": "Total"}
-DISPLAY_TO_KEY = {v: k for k, v in MARKET_DISPLAY.items()}
+    if edge_pct > MAX_EDGE_PCT:
+        return False
+    req_edge = max(DISCORD_MIN_EDGE_PCT, TOTAL_MIN_EDGE_PCT) if market == "total" else DISCORD_MIN_EDGE_PCT
+    if edge_pct < req_edge:
+        return False
+    if market == "moneyline" and odds < ML_MIN_ODDS:
+        return False
+    return True
 
 
 # ---------- ESPN pregame check ----------
@@ -419,14 +444,10 @@ def send_discord_digest(new_plays, run_label, credit_line):
         lines = []
         for r in plays[idx:idx + chunk_size]:
             edge = float(r["Edge %"])
-            icon = "🔥" if edge >= 5.0 else ("💎" if edge >= 2.0 else "▫️")
+            icon = "🔥" if edge >= 3.0 else ("💎" if edge >= 2.0 else "▫️")
             agree = "✅" if r["Agree"] == "Y" else "❌"
             line_txt = "" if r["Line"] == "---" else f" {r['Line']}"
-            if r["Flat Bet"]:
-                stake = (f"**${float(r['Flat Bet']):g} flat** "
-                         f"(Kelly {r['Kelly Units']}u / ${r['Bet Amount']})")
-            else:
-                stake = f"**{r['Kelly Units']}u** (${r['Bet Amount']})"
+            stake = f"**${float(r['Flat Bet']):g} flat**" if r["Flat Bet"] else f"**${FLAT_BET_AMOUNT:g} flat**"
             if r["Weighted Edge %"]:
                 w_txt = f"Weighted {float(r['Weighted Edge %']):+.2f}% ({r['Weighted Books']})"
             else:
@@ -446,8 +467,13 @@ def send_discord_digest(new_plays, run_label, credit_line):
             "title": f"🚨 +EV Game Line Digest ({len(plays)} Plays){part}",
             "description": "\n\n".join(lines),
             "color": 16753920,
-            "footer": {"text": f"Scanned {run_label} CT • Pinnacle no-vig • min edge {MIN_EDGE_PCT}% "
-                                f"• ✅ = weighted model agrees"},
+            "footer": {
+                "text": (
+                    f"Scanned {run_label} CT • Pinnacle no-vig • "
+                    f"Sides {MIN_EDGE_PCT:g}-{MAX_EDGE_PCT:g}% / Totals {TOTAL_MIN_EDGE_PCT:g}-{MAX_EDGE_PCT:g}% • "
+                    f"✅ = weighted >=+{AGREE_MIN_EDGE_PCT:g}%"
+                )
+            },
         }
         post_embed(embed)
 
@@ -463,9 +489,10 @@ def fetch_and_scan():
     now_utc = datetime.now(timezone.utc)
     day_start = run_ct.replace(hour=0, minute=0, second=0, microsecond=0)
     day_end = day_start + timedelta(days=1)
-    print(f"--- EV Game Line Scanner ({run_label} CT) | min edge {MIN_EDGE_PCT}% | "
+    print(f"--- EV Game Line Scanner ({run_label} CT) | sides {MIN_EDGE_PCT:g}-{MAX_EDGE_PCT:g}% | "
+          f"totals {TOTAL_MIN_EDGE_PCT:g}-{MAX_EDGE_PCT:g}% | ML odds >= {ML_MIN_ODDS:+d} | "
           f"look-ahead {MAX_LOOKAHEAD_HRS:g}h (overrides: {SPORT_LOOKAHEAD or 'none'}) ---")
-    print(f"Books: {FETCH_BOOKS} | weights: "
+    print(f"Books: {FETCH_BOOKS} (Novig rank penalty -{NOVIG_RANK_PENALTY_PCT:g}%) | weights: "
           + ", ".join(f"{k}={v:g}" for k, v in BOOK_WEIGHTS.items()))
 
     rows = read_log()
@@ -524,7 +551,7 @@ def fetch_and_scan():
             print(f"{sport_key}: API error {res.status_code} {res.text[:200]}")
             continue
         events = res.json()
-        print(f"\n{sport_key}: {len(events)} events, min edge {min_edge}% "
+        print(f"\n{sport_key}: {len(events)} events, sides >= {min_edge}% / totals >= {market_min_edge('totals', min_edge)}% "
               f"(cost {res.headers.get('x-requests-last', '?')}, left {credits.remaining})")
 
         for event in events:
@@ -565,7 +592,8 @@ def fetch_and_scan():
 
             best = {}
             for book in event.get("bookmakers", []):
-                if book.get("key") not in ALLOWED_BOOKS:
+                book_key = book.get("key")
+                if book_key not in ALLOWED_BOOKS:
                     continue
                 for market in book.get("markets", []):
                     m_key = market["key"]
@@ -578,9 +606,13 @@ def fetch_and_scan():
                         counts["stale_pinny"] += 1
                         continue
 
+                    req_min_edge = market_min_edge(m_key, min_edge)
                     for o in market.get("outcomes", []):
                         name, pt, price = o["name"], o.get("point"), o["price"]
                         if price < MIN_ODDS or price > MAX_ODDS:
+                            continue
+                        if m_key == "h2h" and price < ML_MIN_ODDS:
+                            counts["ml_fav_filtered"] += 1
                             continue
                         if (sport_key.startswith("icehockey") and m_key == "spreads"
                                 and pt is not None and abs(float(pt)) != 1.5):
@@ -591,9 +623,9 @@ def fetch_and_scan():
                             continue
                         edge = true_prob * american_to_decimal(price) - 1
                         edge_pct = edge * 100
-                        if edge_pct < min_edge:
+                        if edge_pct < req_min_edge:
                             continue
-                        if beyond_cap and not passes_discord_rule(m_key, edge_pct):
+                        if beyond_cap and not passes_discord_rule(m_key, edge_pct, price):
                             counts["beyond_lookahead"] += 1
                             continue
                         if edge_pct > MAX_EDGE_PCT:
@@ -601,12 +633,17 @@ def fetch_and_scan():
                                   f"{edge_pct:.1f}% edge, not logged")
                             counts["suspect"] += 1
                             continue
+
+                        # Prioritize soft books over Novig by applying Novig's historical
+                        # ~1.0% edge decay to ranking ONLY (raw Pinnacle edge is still logged).
+                        rank_edge = edge - (NOVIG_RANK_PENALTY_PCT / 100.0 if book_key == "novig" else 0.0)
                         group = MARKET_GROUP[MARKET_DISPLAY[m_key]]
-                        if group not in best or edge > best[group]["edge"]:
+                        if group not in best or rank_edge > best[group]["rank_edge"]:
                             best[group] = {"m_key": m_key, "name": name, "point": pt,
                                            "odds": price, "book": book["title"],
-                                           "book_key": book["key"],
-                                           "true_prob": true_prob, "edge": edge}
+                                           "book_key": book_key,
+                                           "true_prob": true_prob, "edge": edge,
+                                           "rank_edge": rank_edge}
 
             for group, cand in best.items():
                 if (event["id"], group) in seen or (game.lower(), group) in legacy_seen:
