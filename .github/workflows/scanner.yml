@@ -29,32 +29,37 @@ jobs:
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          # Tunables (defaults shown) - edit here instead of in the code
-          MIN_EDGE_PCT: '1.0'
-          MAX_EDGE_PCT: '15.0'
+          # Edge window: 2.0-4.99% for Sides (ML/Spread), 3.0-4.99% for Totals
+          MIN_EDGE_PCT: '2.0'
+          TOTAL_MIN_EDGE_PCT: '3.0'
+          MAX_EDGE_PCT: '4.99'
+          # Plus-money MLs only (filters out negative-CLV ML favorites)
+          ML_MIN_ODDS: '100'
+          # Soft-book priority over Novig when competing for the same game slot
+          NOVIG_RANK_PENALTY_PCT: '1.0'
           MAX_PINNY_LAG_MIN: '10'
           KELLY_FRACTION: '0.25'
           UNIT_SIZE: '25'
           REQUIRE_ESPN_PREGAME: '0'
           # 1 = post a short "no new plays" message with credit usage on empty runs
           DISCORD_EMPTY_RUNS: '1'
-          # Discord filter only (CSV still logs everything). Markets: Moneyline,Spread,Total or ALL
-          DISCORD_MARKETS: 'Spread'
+          # Discord markets & edge floor (Totals also enforce TOTAL_MIN_EDGE_PCT = 3.0%)
+          DISCORD_MARKETS: 'Moneyline,Spread,Total'
           DISCORD_MIN_EDGE_PCT: '2.0'
-          # Flat $ stake for every play that passes the Discord rule above (0 = off)
+          # Flat $ stake for every qualifying play (0 = off)
           FLAT_BET_AMOUNT: '35'
           # Weighted comparison model (✅/❌ in Discord). Odds API keys: Caesars = williamhill_us
-          # Only your books count (pinnacle, novig, fanduel, draftkings, williamhill_us, betmgm, espnbet)
+          # Only usable books count (pinnacle, novig, fanduel, draftkings, williamhill_us, betmgm)
           BOOK_WEIGHTS: 'novig=7.5,fanduel=1.1,draftkings=1,pinnacle=1,williamhill_us=0.3,betmgm=0.1'
           WEIGHTED_EXCLUDE_TARGET: '1'   # leave the bet's own book out of its weighted price
           WEIGHTED_MIN_WEIGHT: '2.0'     # total weight needed before the weighted price counts
-          AGREE_MIN_EDGE_PCT: '0.0'      # weighted edge needed for a ✅
-          # Look-ahead cap: only log games starting within N hours. 'off' = no cap for a sport.
-          MAX_LOOKAHEAD_HRS: '5'
-          SPORT_LOOKAHEAD: 'basketball_ncaab=off'
-          LOOKAHEAD_EXEMPT_DISCORD: '1'   # spread >= 2% plays still logged at any look-ahead
-          # Per-sport edge floors or off, e.g. 'americanfootball_ncaaf=2.0,icehockey_nhl_preseason=off'
-          SPORT_MIN_EDGE: ''
+          AGREE_MIN_EDGE_PCT: '2.5'      # weighted edge needed for a ✅
+          # Strict 8-hour look-ahead cap across all active sports (no exemptions)
+          MAX_LOOKAHEAD_HRS: '8'
+          SPORT_LOOKAHEAD: ''
+          LOOKAHEAD_EXEMPT_DISCORD: '0'
+          # Active sports: NCAAB + NHL only (all others off)
+          SPORT_MIN_EDGE: 'americanfootball_nfl=off,americanfootball_ncaaf=off,basketball_nba=off,basketball_wnba=off,basketball_nba_preseason=off,icehockey_nhl_preseason=off'
         run: python gameline_scanner.py
 
       - name: Commit and push changes
