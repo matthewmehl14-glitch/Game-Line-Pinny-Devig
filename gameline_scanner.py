@@ -452,9 +452,10 @@ def send_discord_digest(new_plays, run_label, credit_line):
                 w_txt = f"Weighted {float(r['Weighted Edge %']):+.2f}% ({r['Weighted Books']})"
             else:
                 w_txt = "Weighted n/a (not enough books)"
+            imp_prob = american_to_prob(parse_odds(r["Odds"])) * 100
             lines.append(
                 f"{agree}{icon} **+{r['Edge %']}%** | **{r['Player']}** {r['Side']}{line_txt}\n"
-                f"↳ **{r['Odds']}** @ {r['Bookmaker']} • {stake} "
+                f"↳ **{r['Odds']} ({imp_prob:.1f}%)** @ {r['Bookmaker']} • {stake} "
                 f"• *{r['Game']}* • {r['Commence CT']} CT\n"
                 f"↳ Pinny +{r['Edge %']}% • {w_txt}"
             )
