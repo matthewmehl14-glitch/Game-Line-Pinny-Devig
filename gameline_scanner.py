@@ -9,7 +9,7 @@ Active strategy (NCAAB + NHL):
   * Books: FanDuel, DraftKings, BetMGM, Caesars (williamhill_us), Novig (theScore/espnbet removed)
   * Soft-book priority: Novig takes a -1.0% ranking penalty when competing against soft books
     for the same game slot, while still logging true raw Pinnacle edge
-  * Weighted consensus: AGREE_MIN_EDGE_PCT = 2.5% for a ✅ check
+  * Weighted consensus: AGREE_MIN_EDGE_PCT = 2.5% for a ✅ bonus badge (no ❌ on valid plays)
   * Flat stake: $35 flat on every qualifying play; manual workflow_dispatch only
 """
 import os
@@ -445,7 +445,7 @@ def send_discord_digest(new_plays, run_label, credit_line):
         for r in plays[idx:idx + chunk_size]:
             edge = float(r["Edge %"])
             icon = "🔥" if edge >= 3.0 else ("💎" if edge >= 2.0 else "▫️")
-            agree = "✅" if r["Agree"] == "Y" else "❌"
+            agree = "✅ " if r["Agree"] == "Y" else ""
             line_txt = "" if r["Line"] == "---" else f" {r['Line']}"
             stake = f"**${float(r['Flat Bet']):g} flat**" if r["Flat Bet"] else f"**${FLAT_BET_AMOUNT:g} flat**"
             if r["Weighted Edge %"]:
@@ -453,7 +453,7 @@ def send_discord_digest(new_plays, run_label, credit_line):
             else:
                 w_txt = "Weighted n/a (not enough books)"
             lines.append(
-                f"{agree} {icon} **+{r['Edge %']}%** | **{r['Player']}** {r['Side']}{line_txt}\n"
+                f"{agree}{icon} **+{r['Edge %']}%** | **{r['Player']}** {r['Side']}{line_txt}\n"
                 f"↳ **{r['Odds']}** @ {r['Bookmaker']} • {stake} "
                 f"• *{r['Game']}* • {r['Commence CT']} CT\n"
                 f"↳ Pinny +{r['Edge %']}% • {w_txt}"
@@ -464,7 +464,7 @@ def send_discord_digest(new_plays, run_label, credit_line):
                 lines.append(hidden_line)
             lines.append(credit_line)
         embed = {
-            "title": f"🚨 +EV Game Line Digest ({len(plays)} Plays){part}",
+            "title": f"🚨 +EV Game Line Digest ({len(plays)} Play{'s' if len(plays) != 1 else ''}){part}",
             "description": "\n\n".join(lines),
             "color": 16753920,
             "footer": {
