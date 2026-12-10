@@ -10,7 +10,7 @@ Active strategy (NCAAB + NHL):
   * Soft-book priority: Novig takes a -1.0% ranking penalty when competing against soft books
     for the same game slot, while still logging true raw Pinnacle edge
   * Weighted consensus: AGREE_MIN_EDGE_PCT = 2.5% for a ✅ bonus badge (no ❌ on valid plays)
-  * Flat stake: $35 flat on every qualifying play; manual workflow_dispatch only
+  * Flat stake: Step-down sizing ($35 flat for first 12 plays/day CT, $20 flat for #13+); manual workflow_dispatch only
 """
 import os
 import re
@@ -89,7 +89,11 @@ DISCORD_MARKETS = {m.strip().lower() for m in
 DISCORD_MIN_EDGE_PCT = float(os.environ.get("DISCORD_MIN_EDGE_PCT", "2.0"))
 
 # Flat stake (in dollars) for every play that passes the Discord rule above. 0 = off.
+# Step-down sizing: first FLAT_STEPDOWN_AFTER plays per CT day risk FLAT_BET_AMOUNT ($35),
+# and subsequent plays (#13+) step down to FLAT_STEPDOWN_AMOUNT ($20). Set AFTER=0 to disable.
 FLAT_BET_AMOUNT = float(os.environ.get("FLAT_BET_AMOUNT", "35"))
+FLAT_STEPDOWN_AFTER = int(os.environ.get("FLAT_STEPDOWN_AFTER", "12"))
+FLAT_STEPDOWN_AMOUNT = float(os.environ.get("FLAT_STEPDOWN_AMOUNT", "20"))
 
 MARKET_DISPLAY = {"h2h": "Moneyline", "spreads": "Spread", "totals": "Total"}
 DISPLAY_TO_KEY = {v: k for k, v in MARKET_DISPLAY.items()}
@@ -412,6 +416,45 @@ def build_play(sport_key, event, m_key, cand, run_ct, commence):
     return row
 
 
+def count_today_flat_plays(rows, today_str):
+    """Count non-excluded plays already logged for today (CT) with a Flat Bet stake."""
+    count = 0
+    for r in rows:
+        if is_separator(r):
+            continue
+        if (r.get("Flag") or "").strip().upper() == "EXCLUDE":
+            continue
+        day_ref = (r.get("Commence CT") or r.get("Timestamp") or "").strip()
+        if not day_ref.startswith(today_str):
+            continue
+        try:
+            if float(r.get("Flat Bet") or 0) > 0:
+                count += 1
+        except ValueError:
+            continue
+    return count
+
+
+def assign_stepdown_stakes(new_plays, prior_today_count):
+    """Assign daily step-down Flat Bet stakes in Edge % descending order within this run.
+
+    Returns {id(row): daily_play_number} for Discord display without altering CSV columns.
+    """
+    shown = [r for r in new_plays if discord_shows(r)]
+    shown.sort(key=lambda r: float(r["Edge %"]), reverse=True)
+    slot_map = {}
+    for offset, r in enumerate(shown, start=1):
+        slot = prior_today_count + offset
+        slot_map[id(r)] = slot
+        if FLAT_BET_AMOUNT > 0:
+            if FLAT_STEPDOWN_AFTER > 0 and slot > FLAT_STEPDOWN_AFTER:
+                stake = FLAT_STEPDOWN_AMOUNT
+            else:
+                stake = FLAT_BET_AMOUNT
+            r["Flat Bet"] = f"{stake:.2f}"
+    return slot_map
+
+
 # ---------- Discord ----------
 def post_embed(embed):
     try:
@@ -420,9 +463,10 @@ def post_embed(embed):
         print(f"Error sending Discord message: {e}")
 
 
-def send_discord_digest(new_plays, run_label, credit_line):
+def send_discord_digest(new_plays, run_label, credit_line, slot_map=None):
     if not DISCORD_WEBHOOK_URL:
         return
+    slot_map = slot_map or {}
     hidden = len(new_plays)
     new_plays = [r for r in new_plays if discord_shows(r)]
     hidden -= len(new_plays)
@@ -439,6 +483,10 @@ def send_discord_digest(new_plays, run_label, credit_line):
     plays = sorted(new_plays, key=lambda r: float(r["Edge %"]), reverse=True)
     chunk_size = 15
     total_chunks = (len(plays) + chunk_size - 1) // chunk_size
+    step_footer = (
+        f" • ${FLAT_BET_AMOUNT:g} first {FLAT_STEPDOWN_AFTER} / ${FLAT_STEPDOWN_AMOUNT:g} after"
+        if FLAT_BET_AMOUNT > 0 and FLAT_STEPDOWN_AFTER > 0 else ""
+    )
 
     for idx in range(0, len(plays), chunk_size):
         lines = []
@@ -447,7 +495,14 @@ def send_discord_digest(new_plays, run_label, credit_line):
             icon = "🔥" if edge >= 3.0 else ("💎" if edge >= 2.0 else "▫️")
             agree = "✅ " if r["Agree"] == "Y" else ""
             line_txt = "" if r["Line"] == "---" else f" {r['Line']}"
-            stake = f"**${float(r['Flat Bet']):g} flat**" if r["Flat Bet"] else f"**${FLAT_BET_AMOUNT:g} flat**"
+            amt = float(r["Flat Bet"]) if r["Flat Bet"] else FLAT_BET_AMOUNT
+            slot = slot_map.get(id(r))
+            if slot is not None and FLAT_STEPDOWN_AFTER > 0 and slot > FLAT_STEPDOWN_AFTER:
+                stake = f"**${amt:g} flat** (#{slot} step-down)"
+            elif slot is not None:
+                stake = f"**${amt:g} flat** (#{slot})"
+            else:
+                stake = f"**${amt:g} flat**"
             if r["Weighted Edge %"]:
                 w_txt = f"Weighted {float(r['Weighted Edge %']):+.2f}% ({r['Weighted Books']})"
             else:
@@ -470,7 +525,7 @@ def send_discord_digest(new_plays, run_label, credit_line):
             "color": 16753920,
             "footer": {
                 "text": (
-                    f"Scanned {run_label} CT • Pinnacle no-vig • "
+                    f"Scanned {run_label} CT • Pinnacle no-vig{step_footer} • "
                     f"Sides {MIN_EDGE_PCT:g}-{MAX_EDGE_PCT:g}% / Totals {TOTAL_MIN_EDGE_PCT:g}-{MAX_EDGE_PCT:g}% • "
                     f"✅ = weighted >=+{AGREE_MIN_EDGE_PCT:g}%"
                 )
@@ -497,6 +552,11 @@ def fetch_and_scan():
           + ", ".join(f"{k}={v:g}" for k, v in BOOK_WEIGHTS.items()))
 
     rows = read_log()
+    today_str = day_start.strftime("%Y-%m-%d")
+    prior_today_flat = count_today_flat_plays(rows, today_str)
+    if FLAT_BET_AMOUNT > 0 and FLAT_STEPDOWN_AFTER > 0:
+        print(f"Flat sizing: ${FLAT_BET_AMOUNT:g} first {FLAT_STEPDOWN_AFTER} plays/day, "
+              f"${FLAT_STEPDOWN_AMOUNT:g} after | already logged today ({today_str}): {prior_today_flat}")
 
     # Dedup: one play per (event, group), where ML + spread share the "side"
     # group. Legacy rows (no Event ID) fall back to (game, group) for 2 days.
@@ -658,13 +718,14 @@ def fetch_and_scan():
                       f"{play['Odds']} @ {play['Bookmaker']} | weighted "
                       f"{play['Weighted Edge %'] or 'n/a'} {'AGREE' if play['Agree'] == 'Y' else 'DISAGREE'}")
 
+    slot_map = assign_stepdown_stakes(new_plays, prior_today_flat)
     if new_plays:
         if any(not is_separator(r) for r in rows):
             rows.append(make_separator(f"=== GAMELINE RUN: {run_label} CT ({len(new_plays)} PLAYS FOUND) ==="))
         rows.extend(new_plays)
     if new_plays or clv_updates:
         write_log(rows)
-    send_discord_digest(new_plays, run_label, credits.line())
+    send_discord_digest(new_plays, run_label, credits.line(), slot_map=slot_map)
 
     print(credits.line().replace("**", ""))
     print(f"\nDone. {len(new_plays)} new plays, {clv_updates} CLV updates. "
