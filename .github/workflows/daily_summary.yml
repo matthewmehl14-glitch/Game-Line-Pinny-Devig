@@ -1,0 +1,38 @@
+name: Daily Play Summary
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Target date in CT (YYYY-MM-DD, leave blank for today)"
+        required: false
+        default: ""
+        type: string
+      pregame_only:
+        description: "Only show games that haven't tipped off yet"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run daily summary
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TARGET_DATE: ${{ inputs.date }}
+          PREGAME_ONLY: ${{ inputs.pregame_only }}
+          FLAT_STEPDOWN_AFTER: "12"
+        run: python daily_summary.py
